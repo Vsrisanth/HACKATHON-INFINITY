@@ -39,11 +39,30 @@ def _enrich_warehouse(db, w: dict, cid: str) -> dict:
         "available_vehicle_count": sum(1 for v in vehicles if v.get("status") == "available"),
         "driver_count": len(drivers),
         "assigned_managers": managers,
+        "assigned_manager_ids": [m["id"] for m in managers],
         "pending_orders": pending_orders,
         "utilization_pct": safe_ratio_pct(assigned_weight, cap),
         "assigned_weight_kg": round(assigned_weight, 2),
     })
     return doc
+
+
+def _validate_company_manager_ids(db, cid: str, raw_ids) -> tuple[list[dict] | None, str | None]:
+    if not isinstance(raw_ids, list):
+        return None, "assigned_manager_ids must be a list of Warehouse Manager user IDs."
+    seen: set[str] = set()
+    managers: list[dict] = []
+    for raw_id in raw_ids:
+        uid = str(raw_id or "").strip()
+        if not uid or uid in seen:
+            continue
+        u_oid = to_object_id(uid)
+        u = db.users.find_one({"_id": u_oid, "company_id": cid, "role": "warehouse_manager"}) if u_oid else None
+        if not u:
+            return None, f"Invalid or unauthorized Warehouse Manager ID: {uid}"
+        seen.add(uid)
+        managers.append(u)
+    return managers, None
 
 
 @warehouse_bp.get("")
@@ -61,7 +80,10 @@ def list_warehouses():
     elif g.current_role == "warehouse_manager":
         allowed_wh = get_allowed_warehouse_ids()
         if allowed_wh is not None:
-            q["_id"] = {"$in": [to_object_id(wid) for wid in allowed_wh if to_object_id(wid)]}
+            wh_oids = [to_object_id(wid) for wid in allowed_wh if to_object_id(wid)]
+            if not wh_oids:
+                return jsonify({"warehouses": []})
+            q["_id"] = {"$in": wh_oids}
     warehouses = list(db.warehouses.find(q).sort("warehouse_code", 1))
     return jsonify({"warehouses": [_enrich_warehouse(db, w, cid) for w in warehouses]})
 
@@ -94,8 +116,25 @@ def create_warehouse():
         return jsonify({"error": "Valid latitude (-90 to 90) and longitude (-180 to 180) are required."}), 400
 
     db = get_db()
+    cid = g.current_company_id
+    assigned_managers: list[dict] = []
+    if "assigned_manager_ids" in data:
+        mgrs, err = _validate_company_manager_ids(db, cid, data.get("assigned_manager_ids"))
+        if err:
+            return jsonify({"error": err}), 400
+        assigned_managers = mgrs or []
+    else:
+        # When omitted in a single-manager company, assign the sole active manager so new depots appear immediately.
+        active_wms = list(db.users.find({"company_id": cid, "role": "warehouse_manager", "is_active": True}))
+        if len(active_wms) == 1:
+            assigned_managers = active_wms
+
+    manager_name_val = str(data.get("manager_name", "")).strip()
+    if not manager_name_val and assigned_managers:
+        manager_name_val = ", ".join(m.get("name") or m.get("email") or "" for m in assigned_managers if (m.get("name") or m.get("email")))
+
     doc = {
-        "company_id": g.current_company_id,
+        "company_id": cid,
         "warehouse_code": code,
         "name": name,
         "locality": str(data.get("locality", name)).strip(),
@@ -103,7 +142,7 @@ def create_warehouse():
         "lat": float(lat),
         "lng": float(lng),
         "location": make_geojson_point(lat, lng),
-        "manager_name": str(data.get("manager_name", "")).strip(),
+        "manager_name": manager_name_val,
         "storage_capacity_kg": max(0.0, safe_float(data.get("storage_capacity_kg"), 10000.0)),
         "contact_phone": str(data.get("contact_phone", "")).strip(),
         "contact_email": str(data.get("contact_email", "")).strip(),
@@ -118,8 +157,27 @@ def create_warehouse():
     except DuplicateKeyError:
         return jsonify({"error": f"Warehouse code '{code}' already exists in this company."}), 409
 
-    log_activity("warehouse_created", "warehouse", str(doc["_id"]), f"Created warehouse {code} - {name}")
-    return jsonify({"warehouse": _enrich_warehouse(db, doc, g.current_company_id)}), 201
+    wid = str(doc["_id"])
+    now = utc_now()
+    for mgr in assigned_managers:
+        db.users.update_one(
+            {"_id": mgr["_id"], "company_id": cid, "role": "warehouse_manager"},
+            {"$addToSet": {"assigned_warehouses": wid}, "$set": {"updated_at": now}},
+        )
+        push_notification(
+            cid,
+            f"Warehouse assigned: {code}",
+            f"You have been assigned to manage {name} ({code}).",
+            level="info",
+            category="warehouse",
+            target_roles=["warehouse_manager"],
+            target_warehouse_id=wid,
+            target_user_id=str(mgr["_id"]),
+            link_path="/warehouses",
+        )
+
+    log_activity("warehouse_created", "warehouse", wid, f"Created warehouse {code} - {name}")
+    return jsonify({"warehouse": _enrich_warehouse(db, doc, cid)}), 201
 
 
 @warehouse_bp.put("/<warehouse_id>")
@@ -165,7 +223,51 @@ def update_warehouse(warehouse_id):
         updates["lng"] = float(lng)
         updates["location"] = make_geojson_point(lat, lng)
 
-    db.warehouses.update_one({"_id": oid, "company_id": g.current_company_id}, {"$set": updates})
+    cid = g.current_company_id
+    new_managers: list[dict] | None = None
+    if "assigned_manager_ids" in data:
+        if g.current_role != "admin":
+            return jsonify({"error": "Only the central Admin can change warehouse manager assignments."}), 403
+        mgrs, err = _validate_company_manager_ids(db, cid, data.get("assigned_manager_ids"))
+        if err:
+            return jsonify({"error": err}), 400
+        new_managers = mgrs or []
+        if "manager_name" not in data:
+            updates["manager_name"] = ", ".join(m.get("name") or m.get("email") or "" for m in new_managers if (m.get("name") or m.get("email")))
+
+    db.warehouses.update_one({"_id": oid, "company_id": cid}, {"$set": updates})
+    if new_managers is not None:
+        now = utc_now()
+        old_mgr_ids = {
+            str(u["_id"])
+            for u in db.users.find({"company_id": cid, "role": "warehouse_manager", "assigned_warehouses": warehouse_id}, {"_id": 1})
+        }
+        new_mgr_ids = [mgr["_id"] for mgr in new_managers]
+        new_mgr_id_strs = {str(x) for x in new_mgr_ids}
+        db.users.update_many(
+            {"company_id": cid, "role": "warehouse_manager", "_id": {"$nin": new_mgr_ids}},
+            {"$pull": {"assigned_warehouses": warehouse_id}, "$set": {"updated_at": now}},
+        )
+        for mgr in new_managers:
+            db.users.update_one(
+                {"_id": mgr["_id"], "company_id": cid, "role": "warehouse_manager"},
+                {"$addToSet": {"assigned_warehouses": warehouse_id}, "$set": {"updated_at": now}},
+            )
+            if str(mgr["_id"]) not in old_mgr_ids:
+                push_notification(
+                    cid,
+                    f"Warehouse assigned: {existing.get('warehouse_code', '')}",
+                    f"You have been assigned to manage {updates.get('name', existing.get('name', ''))}.",
+                    level="info",
+                    category="warehouse",
+                    target_roles=["warehouse_manager"],
+                    target_warehouse_id=warehouse_id,
+                    target_user_id=str(mgr["_id"]),
+                    link_path="/warehouses",
+                )
+        if not new_mgr_id_strs and "manager_name" not in data:
+            db.warehouses.update_one({"_id": oid, "company_id": cid}, {"$set": {"manager_name": ""}})
+
     updated = db.warehouses.find_one({"_id": oid})
     if updates.get("status") == "inactive" and existing.get("status") != "inactive":
         affected = db.routes.count_documents({"company_id": g.current_company_id, "warehouse_id": warehouse_id, "status": "planned"})
@@ -197,5 +299,9 @@ def delete_warehouse(warehouse_id):
     res = db.warehouses.delete_one({"_id": oid, "company_id": g.current_company_id})
     if res.deleted_count == 0:
         return jsonify({"error": "Warehouse not found."}), 404
+    db.users.update_many(
+        {"company_id": g.current_company_id},
+        {"$pull": {"assigned_warehouses": warehouse_id}},
+    )
     log_activity("warehouse_deleted", "warehouse", warehouse_id, "Deleted warehouse")
     return jsonify({"message": "Warehouse deleted successfully."})

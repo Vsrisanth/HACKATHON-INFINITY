@@ -72,7 +72,7 @@ export default function WarehouseDetailsPage() {
             <div className="p-3 rounded-xl bg-[var(--rm-surface-alt)]"><div className="text-[var(--rm-text-muted)]">Vehicles</div><div className="font-extrabold text-base">{vehicles.length}</div></div>
             <div className="p-3 rounded-xl bg-[var(--rm-surface-alt)]"><div className="text-[var(--rm-text-muted)]">Drivers</div><div className="font-extrabold text-base">{drivers.length}</div></div>
             <div className="p-3 rounded-xl bg-[var(--rm-surface-alt)]"><div className="text-[var(--rm-text-muted)]">Orders / Trips</div><div className="font-extrabold text-base">{orders.length} / {trips.length}</div></div>
-            <div className="col-span-2 pt-2 text-[var(--rm-text-muted)]">Contact: {wh.contact_phone || '—'} · Managers: {(wh.assigned_managers || []).join(', ') || '—'}</div>
+            <div className="col-span-2 pt-2 text-[var(--rm-text-muted)]">Contact: {wh.contact_phone || '—'} · Managers: {(wh.assigned_managers || []).map((m) => (typeof m === 'string' ? m : m.name || m.email)).join(', ') || '—'}</div>
           </div>
           <div className="lg:col-span-7 rm-card p-3">
             <RouteMap warehouses={[wh]} orders={orders} routes={routes} height="280px" />
