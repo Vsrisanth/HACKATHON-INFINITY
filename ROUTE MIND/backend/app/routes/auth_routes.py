@@ -320,9 +320,24 @@ def request_password_reset():
     if not validate_email(email):
         return jsonify({"error": "Enter a valid email address."}), 400
 
+    smtp_host = (Config.SMTP_HOST or "").strip()
+    if Config.IS_PRODUCTION and not smtp_host:
+        return jsonify({
+            "error": (
+                "Password reset email delivery (SMTP) is not configured on this server. "
+                "Set SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, and SMTP_FROM to send reset tokens by email, "
+                "or contact the Central Admin."
+            ),
+            "delivery_mode": "smtp_not_configured",
+            "smtp_configured": False,
+        }), 503
+
     db = get_db()
     user = db.users.find_one({"email": email})
     resp = {"message": "If an account exists for that email, a single-use reset token (valid 30 minutes) has been processed."}
+    if Config.IS_PRODUCTION:
+        resp["delivery_mode"] = "smtp_email"
+        resp["smtp_configured"] = True
     if user:
         reset_token = generate_reset_token()
         expires_at = utc_now() + timedelta(minutes=30)
@@ -342,12 +357,13 @@ def request_password_reset():
             resp["dev_reset_token"] = reset_token
             resp["expires_at"] = expires_at.isoformat()
             resp["delivery_mode"] = "dev_inline"
-            resp["smtp_configured"] = bool(Config.SMTP_HOST)
+            resp["smtp_configured"] = bool(smtp_host)
             resp["message"] = (
-                "Development mode: SMTP is not configured, so a single-use reset token (valid 30 minutes) "
-                "is shown below."
+                "SMTP delivery failed; showing single-use dev reset token (valid 30 minutes) below."
+                if smtp_host
+                else "Development mode: SMTP is not configured, so a single-use reset token (valid 30 minutes) is shown below."
             )
-        elif email_sent:
+        elif not Config.IS_PRODUCTION and email_sent:
             resp["delivery_mode"] = "smtp_email"
             resp["smtp_configured"] = True
     elif not Config.IS_PRODUCTION:
@@ -357,7 +373,7 @@ def request_password_reset():
             sort=[("created_at", -1)],
         )
         resp["delivery_mode"] = "not_found_dev"
-        resp["smtp_configured"] = bool(Config.SMTP_HOST)
+        resp["smtp_configured"] = bool(smtp_host)
         if pending:
             st = str(pending.get("status", "pending_verification")).replace("_", " ")
             resp["registration_status"] = pending.get("status")

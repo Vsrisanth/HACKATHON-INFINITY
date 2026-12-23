@@ -88,9 +88,10 @@ export default function LoginPage() {
       const { data } = await api.post('/auth/request-password-reset', { email: cleanEmail })
       setEmail(cleanEmail)
       setResetInfo(data)
-      if (data.delivery_mode === 'not_found_dev') {
-        setResetError(data.message || 'No active account found for that email.')
-        addToast(data.message || 'No active account found for that email.', 'error')
+      if (data.delivery_mode === 'not_found_dev' || data.delivery_mode === 'smtp_not_configured') {
+        const msg = data.error || data.message || 'Could not generate reset token.'
+        setResetError(msg)
+        addToast(msg, 'error')
         return
       }
       if (data.dev_reset_token) {
@@ -103,7 +104,9 @@ export default function LoginPage() {
       }
       setResetStep(2)
     } catch (err) {
-      const msg = err.response?.data?.error || 'Could not process reset request.'
+      const payload = err.response?.data || {}
+      const msg = payload.error || 'Could not process reset request.'
+      setResetInfo(payload.delivery_mode ? payload : null)
       setResetError(msg)
       addToast(msg, 'error')
     } finally {
@@ -245,7 +248,9 @@ export default function LoginPage() {
                     <span>{resetError}</span>
                   </div>
                   <div className="flex flex-wrap gap-3 pl-6 font-semibold">
-                    {resetInfo?.registration_status ? (
+                    {resetInfo?.delivery_mode === 'smtp_not_configured' ? (
+                      <Link to="/login" onClick={() => resetPasswordState(0)} className="underline">Back to Sign In</Link>
+                    ) : resetInfo?.registration_status ? (
                       <Link to="/registration-status" className="underline">Check Application Status →</Link>
                     ) : (
                       <>
